@@ -11,6 +11,15 @@ import { ResumeFileNameSanitizer } from "../features/matching/utils/ResumeFileNa
 import { RESUME_GENERATION_PROMPT } from "../features/matching/llm/ResumeGenerationPrompt";
 import { CandidateProfileSerializer } from "../features/candidate/profile/CandidateProfileSerializer";
 
+import {
+  REQUIREMENT_EXTRACTION_PROMPT,
+  CANDIDATE_EVIDENCE_EVALUATION_PROMPT,
+  buildEvaluationPayload,
+} from "../features/matching/llm/FullMatchPrompt";
+import { MatchResultBuilder } from "../features/matching/MatchResultBuilder";
+import type { JobRequirement, EvidenceLevel } from "../features/matching/types/match.types";
+import type { CandidateProfile } from "../features/candidate";
+
 interface ActiveStream {
   controller: AbortController;
   port: chrome.runtime.Port | null;
@@ -18,6 +27,7 @@ interface ActiveStream {
   matchUrl?: string;
   candidateId?: string;
   tabUrl?: string;
+  step?: string;
 }
 
 const activeStreams = new Map<string, ActiveStream>();
@@ -26,6 +36,18 @@ async function getOllamaConfig(): Promise<OllamaConfig> {
   const result = await chrome.storage.local.get(OLLAMA_STORAGE_KEY);
   return (result[OLLAMA_STORAGE_KEY] as OllamaConfig | undefined) ?? DEFAULT_OLLAMA_CONFIG;
 }
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message?.type === "trigger_background_resume" && message.jobUrl && message.matchResult) {
+    generateBackgroundResume(message.jobUrl, message.matchResult)
+      .then(() => sendResponse({ success: true }))
+      .catch((err) => {
+        console.warn("[ServiceWorker] Resume generation error:", err);
+        sendResponse({ success: false, error: err?.message });
+      });
+    return true; // Keep message channel open for async response
+  }
+});
 
 chrome.runtime.onConnect.addListener(
   (port) => {
@@ -37,6 +59,18 @@ chrome.runtime.onConnect.addListener(
 
     port.onMessage.addListener(
       async (message) => {
+        if (
+          message.type === "stream:match_start" ||
+          message.type === "match:start"
+        ) {
+          await handleMatchStart(
+            port,
+            message.requestId,
+            message.payload,
+          );
+          return;
+        }
+
         if (
           message.type ===
           "stream:start"
@@ -72,20 +106,13 @@ chrome.runtime.onConnect.addListener(
               (message.candidateId && stream.candidateId === message.candidateId)
             ) {
               stream.port = port;
-              // Send current accumulated content immediately to rehydrate UI
+              // Send current accumulated content and step immediately to rehydrate UI
               try {
                 port.postMessage({
-                  type: "stream:chunk",
+                  type: "stream:step",
                   requestId: message.requestId,
-                  chunk: {
-                    model: "stream",
-                    created_at: new Date().toISOString(),
-                    message: {
-                      role: "assistant",
-                      content: stream.accumulatedText,
-                    },
-                    done: false,
-                  },
+                  step: stream.step || "evaluating",
+                  tokens: Math.round(stream.accumulatedText.length / 4),
                 });
               } catch {}
             }
@@ -371,6 +398,311 @@ function cancelStream(requestId: string) {
     activeStreams.delete(requestId);
   }
 }
+
+/**
+ * Executes the entire 2-Stage Matching Pipeline in the Background Service Worker.
+ * 
+ * Pipeline:
+ * Stage 1: LLM Requirement Extraction
+ * Stage 2: LLM Semantic Evidence Evaluation against Candidate Profile
+ * Stage 3: Deterministic Scoring & Storage Persistence
+ * Stage 4: Trigger Background ATS Resume Generation
+ */
+async function handleMatchStart(
+  port: chrome.runtime.Port,
+  requestId: string,
+  payload: {
+    jobText: string;
+    candidate: CandidateProfile;
+    matchUrl: string;
+    model?: string;
+  }
+) {
+  const controller = new AbortController();
+  const normalizedUrl = normalizeJobUrl(payload.matchUrl);
+  const statusKey = `match_status:${normalizedUrl}`;
+  const matchStoreKey = `job_copilot_match:${normalizedUrl}`;
+
+  const streamEntry: ActiveStream = {
+    controller,
+    port: port as chrome.runtime.Port | null,
+    accumulatedText: "",
+    matchUrl: payload.matchUrl,
+    candidateId: payload.candidate?.candidateId || "candidate_default",
+    step: "evaluating_step1",
+  };
+
+  activeStreams.set(requestId, streamEntry);
+
+  try {
+    const config = await getOllamaConfig();
+    const model = payload.model || config.model;
+
+    const chatModel = createLangChainChatOllama(config, {
+      model,
+      temperature: 0.1,
+      format: "json",
+    });
+
+    const reqsCacheKey = `job_copilot_reqs:${normalizedUrl}`;
+
+    // Check if requirements are already extracted for this job
+    let parsedReqs: any = null;
+    try {
+      const cachedReqRes = await chrome.storage.local.get(reqsCacheKey);
+      if (cachedReqRes[reqsCacheKey]?.requirements?.length) {
+        parsedReqs = cachedReqRes[reqsCacheKey];
+      }
+    } catch {}
+
+    if (!parsedReqs) {
+      // -------------------------------------------------------------------------
+      // Stage 1: Requirement Extraction (Only runs once per job)
+      // -------------------------------------------------------------------------
+      streamEntry.step = "evaluating_step1";
+      streamEntry.accumulatedText = "";
+
+      await chrome.storage.local.set({
+        [statusKey]: {
+          status: "evaluating_step1",
+          tokens: 0,
+          timestamp: Date.now(),
+        },
+      }).catch(() => {});
+
+      if (streamEntry.port) {
+        try {
+          streamEntry.port.postMessage({
+            type: "stream:step",
+            requestId,
+            step: "evaluating_step1",
+            tokens: 0,
+          });
+        } catch {}
+      }
+
+      const jdUserPrompt = `
+=== RAW JOB DESCRIPTION ===
+${payload.jobText.trim()}
+
+Extract all technical requirements and categorize into the 8 dimensions. Return valid JSON only.
+`;
+
+      const reqStream = await chatModel.stream(
+        [
+          new SystemMessage(REQUIREMENT_EXTRACTION_PROMPT),
+          new HumanMessage(jdUserPrompt),
+        ],
+        { signal: controller.signal }
+      );
+
+      let reqAccumulated = "";
+      for await (const chunk of reqStream) {
+        if (controller.signal.aborted) return;
+        const chunkText = typeof chunk.content === "string"
+          ? chunk.content
+          : Array.isArray(chunk.content)
+          ? chunk.content.map((c: any) => c.text || "").join("")
+          : "";
+
+        reqAccumulated += chunkText;
+        streamEntry.accumulatedText = reqAccumulated;
+
+        if (streamEntry.port) {
+          try {
+            streamEntry.port.postMessage({
+              type: "stream:chunk",
+              requestId,
+              step: "evaluating_step1",
+              chunk: {
+                model,
+                created_at: new Date().toISOString(),
+                message: { role: "assistant", content: chunkText },
+                done: false,
+              },
+            });
+          } catch {
+            streamEntry.port = null;
+          }
+        }
+      }
+
+      // Parse Stage 1 extracted requirements
+      const cleanedReq = reqAccumulated.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+      try {
+        parsedReqs = JSON.parse(cleanedReq);
+      } catch {
+        const match = cleanedReq.match(/\{[\s\S]*\}/);
+        if (match) parsedReqs = JSON.parse(match[0]);
+        else throw new Error("Failed to parse extracted job requirements JSON");
+      }
+
+      // Cache extracted requirements for instant rematching
+      if (parsedReqs?.requirements?.length) {
+        await chrome.storage.local.set({ [reqsCacheKey]: parsedReqs }).catch(() => {});
+      }
+    }
+
+
+    const rawReqs: JobRequirement[] = Array.isArray(parsedReqs?.requirements)
+      ? parsedReqs.requirements
+      : [];
+
+    // -------------------------------------------------------------------------
+    // Stage 2: Semantic Evidence Evaluation
+    // -------------------------------------------------------------------------
+    streamEntry.step = "evaluating_step2";
+    streamEntry.accumulatedText = "";
+
+    await chrome.storage.local.set({
+      [statusKey]: {
+        status: "evaluating_step2",
+        tokens: 0,
+        timestamp: Date.now(),
+      },
+    }).catch(() => {});
+
+    if (streamEntry.port) {
+      try {
+        streamEntry.port.postMessage({
+          type: "stream:step",
+          requestId,
+          step: "evaluating_step2",
+          tokens: 0,
+        });
+      } catch {}
+    }
+
+    const candidateProfileText = CandidateProfileSerializer.serialize(payload.candidate);
+    const evalPayload = buildEvaluationPayload(rawReqs, candidateProfileText);
+
+    const evalStream = await chatModel.stream(
+      [
+        new SystemMessage(CANDIDATE_EVIDENCE_EVALUATION_PROMPT),
+        new HumanMessage(evalPayload),
+      ],
+      { signal: controller.signal }
+    );
+
+    let evalAccumulated = "";
+    for await (const chunk of evalStream) {
+      if (controller.signal.aborted) return;
+      const chunkText = typeof chunk.content === "string"
+        ? chunk.content
+        : Array.isArray(chunk.content)
+        ? chunk.content.map((c: any) => c.text || "").join("")
+        : "";
+
+      evalAccumulated += chunkText;
+      streamEntry.accumulatedText = evalAccumulated;
+
+      if (streamEntry.port) {
+        try {
+          streamEntry.port.postMessage({
+            type: "stream:chunk",
+            requestId,
+            step: "evaluating_step2",
+            chunk: {
+              model,
+              created_at: new Date().toISOString(),
+              message: { role: "assistant", content: chunkText },
+              done: false,
+            },
+          });
+        } catch {
+          streamEntry.port = null;
+        }
+      }
+    }
+
+    // Parse Stage 2 evaluated requirements
+    const cleanedEval = evalAccumulated.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
+    let evalParsed: any;
+    try {
+      evalParsed = JSON.parse(cleanedEval);
+    } catch {
+      const match = cleanedEval.match(/\{[\s\S]*\}/);
+      if (match) evalParsed = JSON.parse(match[0]);
+      else throw new Error("Failed to parse semantic evidence evaluation JSON");
+    }
+
+    const candidateId = payload.candidate?.candidateId || "candidate_default";
+    let finalResult: any;
+
+    if (Array.isArray(evalParsed?.matches) && evalParsed.matches.length > 0) {
+      const normalisedMatches = evalParsed.matches.map((m: any) => ({
+        ...m,
+        level: (m.evidence_level || m.level || "unproven") as EvidenceLevel,
+      }));
+      finalResult = MatchResultBuilder.buildFromLLMMatches(
+        parsedReqs,
+        normalisedMatches,
+        candidateId,
+        `job-${Date.now()}`
+      );
+    } else {
+      // Fallback if LLM #2 returned empty
+      finalResult = MatchResultBuilder.buildFromParsedRequirements(
+        parsedReqs,
+        payload.candidate,
+        candidateId
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 3: Save Final Match & Mark Completed
+    // -------------------------------------------------------------------------
+    await chrome.storage.local.set({
+      [matchStoreKey]: finalResult,
+      [statusKey]: {
+        status: "completed",
+        timestamp: Date.now(),
+      },
+    });
+
+    // Notify connected popup if active
+    if (streamEntry.port) {
+      try {
+        streamEntry.port.postMessage({
+          type: "stream:complete",
+          requestId,
+          result: finalResult,
+        });
+      } catch {}
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 4: Trigger Background ATS Resume Tailoring
+    // -------------------------------------------------------------------------
+    generateBackgroundResume(payload.matchUrl, finalResult).catch((err) => {
+      console.warn("[ServiceWorker] Auto-resume generation error:", err);
+    });
+  } catch (error) {
+    if (controller.signal.aborted) return;
+
+    await chrome.storage.local.set({
+      [statusKey]: {
+        status: "error",
+        error: error instanceof Error ? error.message : "Matching failed",
+        timestamp: Date.now(),
+      },
+    }).catch(() => {});
+
+    if (streamEntry.port) {
+      try {
+        streamEntry.port.postMessage({
+          type: "stream:error",
+          requestId,
+          error: error instanceof Error ? error.message : "Matching failed",
+        });
+      } catch {}
+    }
+  } finally {
+    activeStreams.delete(requestId);
+  }
+}
+
+
 
 async function generateBackgroundResume(jobUrl: string, matchResult: any) {
   if (!chrome.storage?.local) return;

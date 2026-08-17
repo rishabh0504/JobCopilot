@@ -129,21 +129,23 @@ export function usePortStream<TChunk>({
         [connect],
     );
 
-    const cancel = useCallback(() => {
+    const cancel = useCallback((explicitRequestId?: string) => {
         const requestId =
-            requestIdRef.current;
+            explicitRequestId || requestIdRef.current;
 
         if (!requestId) {
             return;
         }
 
-        portRef.current?.postMessage({
+        const port = portRef.current || connect();
+        port.postMessage({
             type: "stream:cancel",
             requestId,
         });
 
         requestIdRef.current = null;
-    }, []);
+    }, [connect]);
+
 
     const disconnect = useCallback(() => {
         portRef.current?.disconnect();

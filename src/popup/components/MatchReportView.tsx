@@ -8,7 +8,6 @@ import {
   Zap,
   ChevronDown,
   ChevronUp,
-  Quote,
   ShieldCheck,
   ArrowRight,
   Download,
@@ -17,31 +16,121 @@ import {
   Loader2,
   Briefcase,
   Layers,
+  PlusCircle,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { JobMatchResult, RequirementMatch } from '@/features/matching';
-import { CandidateProfile } from '@/features/candidate';
+import { JobMatchResult, RequirementMatch, MatchResultBuilder, MatchRepository } from '@/features/matching';
+import {
+  CandidateProfile,
+  CandidateMemoryService,
+  ChromeCandidateMemoryRepository,
+} from '@/features/candidate';
 import { normalizeJobUrl } from '@/features/ai-integration';
 
 interface MatchReportViewProps {
   matchResult: JobMatchResult;
   candidate?: CandidateProfile | null;
   jobUrl?: string;
-  onReRunMatch?: () => void;
+  onMatchResultUpdated?: (updated: JobMatchResult) => void;
   onOpenResumeGenerator?: () => void;
-  isMatching?: boolean;
 }
 
 export const MatchReportView: React.FC<MatchReportViewProps> = ({
-  matchResult,
+  matchResult: propMatchResult,
+  candidate,
   jobUrl,
+  onMatchResultUpdated,
   onOpenResumeGenerator,
 }) => {
+
+  const [matchResult, setMatchResult] = useState<JobMatchResult>(propMatchResult);
+
+  // Sync state when prop updates
+  React.useEffect(() => {
+    setMatchResult(propMatchResult);
+  }, [propMatchResult]);
+
   const [copied, setCopied] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [resumeData, setResumeData] = useState<{ markdown: string; fileName: string } | null>(null);
   const [expandedReq, setExpandedReq] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'dimensions' | 'requirements' | 'tailoring'>('dimensions');
+
+  // Multi-target claiming state
+  const [claimingReqId, setClaimingReqId] = useState<string | null>(null);
+  const [selectedTargets, setSelectedTargets] = useState<{ addToGeneral: boolean; expIds: string[] }>({
+    addToGeneral: true,
+    expIds: [],
+  });
+  const [isSavingSkill, setIsSavingSkill] = useState(false);
+  const [addedSkills, setAddedSkills] = useState<Set<string>>(new Set());
+
+  const memoryService = React.useMemo(
+    () => new CandidateMemoryService(new ChromeCandidateMemoryRepository()),
+    []
+  );
+  const matchRepo = React.useMemo(() => new MatchRepository(), []);
+
+  const handleSaveClaimedSkill = async (targetReq: RequirementMatch) => {
+    const candidateId = candidate?.candidateId || (candidate as any)?.id || 'candidate_default';
+    setIsSavingSkill(true);
+    const skillName = targetReq.label;
+    try {
+      // 1. Save to candidate profile in Chrome Storage (both general skills & experience roles)
+      const updatedProfile = await memoryService.addSkillToProfile(
+        candidateId,
+        skillName,
+        {
+          addToGeneralSkills: selectedTargets.addToGeneral,
+          experienceIds: selectedTargets.expIds,
+        }
+      );
+
+      // Also ensure candidate:current_profile:candidate_default is directly broadcasted
+      if (updatedProfile && chrome.storage?.local) {
+        await chrome.storage.local.set({
+          [`candidate:current_profile:${candidateId}`]: updatedProfile,
+        });
+      }
+
+      // 2. Determine evidence level: strong if attached to an experience role, partial if general skills matrix
+      const newLevel = selectedTargets.expIds.length > 0 ? 'strong' : 'partial';
+
+      // 3. Incrementally update the match result deterministically (Zero LLM flakiness / zero latency)
+      const updatedMatch = MatchResultBuilder.updateRequirementEvidence(
+        matchResult,
+        targetReq.requirementId || skillName,
+        newLevel,
+        `Skill claimed and verified by user (${newLevel === 'strong' ? 'added to experience roles' : 'added to skills matrix'}).`
+      );
+
+      setMatchResult(updatedMatch);
+      if (onMatchResultUpdated) {
+        onMatchResultUpdated(updatedMatch);
+      }
+
+      // 4. Persist updated match result to Chrome local storage
+      if (jobUrl) {
+        await matchRepo.saveMatch(jobUrl, updatedMatch);
+
+        // 5. Trigger updated background resume tailoring with the newly claimed skill
+        chrome.runtime?.sendMessage?.({
+          type: 'trigger_background_resume',
+          jobUrl,
+          matchResult: updatedMatch,
+        }).catch(() => {});
+      }
+
+      setAddedSkills((prev) => new Set([...prev, skillName.toLowerCase()]));
+      setClaimingReqId(null);
+    } catch (err) {
+      console.error('Failed to add skill to candidate profile:', err);
+    } finally {
+      setIsSavingSkill(false);
+    }
+  };
+
+
 
   // Check storage for pre-generated resume
   React.useEffect(() => {
@@ -403,33 +492,123 @@ export const MatchReportView: React.FC<MatchReportViewProps> = ({
                     </div>
                   </div>
 
-                  {isExpanded && (
-                    <div className="mt-2 pt-2 border-t border-slate-200/60 space-y-1.5 animate-in fade-in-50 text-[10px]">
-                      <p className="text-slate-600 font-medium leading-relaxed">{req.reasoning}</p>
-
-                      {req.evidenceAtoms && req.evidenceAtoms.length > 0 && (
-                        <div className="space-y-1 pt-1">
-                          <span className="text-[9px] font-bold uppercase tracking-wider text-slate-400 block">
-                            Candidate Evidence Sources ({req.evidenceAtoms.length})
+                  {/* Dynamic Multi-Target Claim Skill Action */}
+                  <div className="pt-2 border-t border-slate-100 flex flex-col gap-1.5" onClick={(e) => e.stopPropagation()}>
+                    {claimingReqId === req.requirementId ? (
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[10px] font-bold text-slate-800 flex items-center gap-1">
+                            <PlusCircle className="h-3 w-3 text-emerald-600" />
+                            Add &ldquo;{req.label}&rdquo; to Profile &amp; Experience
                           </span>
-                          {req.evidenceAtoms.map((atom) => (
-                            <div
-                              key={atom.id}
-                              className="p-1.5 rounded-lg bg-white border border-slate-200/80 text-slate-700 flex items-start gap-1.5 shadow-2xs"
-                            >
-                              <Quote className="h-3 w-3 text-emerald-600 shrink-0 mt-0.5" />
-                              <div className="space-y-0.5">
-                                <span className="font-bold text-[9px] text-slate-900 block">
-                                  [{atom.id}] {atom.company ? `${atom.company} (${atom.role || ''})` : atom.sourceType.toUpperCase()}
-                                </span>
-                                <p className="text-[9.5px] italic text-slate-600">{atom.text}</p>
-                              </div>
-                            </div>
-                          ))}
+                          <button
+                            onClick={() => setClaimingReqId(null)}
+                            className="text-[10px] text-slate-400 hover:text-slate-700 font-bold cursor-pointer"
+                          >
+                            Cancel
+                          </button>
                         </div>
-                      )}
-                    </div>
-                  )}
+
+                        <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                          {/* 1. General Profile Skills Checkbox */}
+                          <label className="flex items-center gap-2 p-1.5 rounded bg-white border border-slate-200/80 text-[9.5px] cursor-pointer hover:bg-slate-50">
+                            <input
+                              type="checkbox"
+                              checked={selectedTargets.addToGeneral}
+                              onChange={(e) =>
+                                setSelectedTargets((prev) => ({
+                                  ...prev,
+                                  addToGeneral: e.target.checked,
+                                }))
+                              }
+                              className="h-3 w-3 rounded text-emerald-600 focus:ring-emerald-500"
+                            />
+                            <span className="font-semibold text-slate-800">General Skills Matrix</span>
+                          </label>
+
+                          {/* 2. Candidate Experience Checkboxes (100% Dynamic) */}
+                          {candidate?.experience && candidate.experience.length > 0 && (
+                            <div className="space-y-1">
+                              <span className="text-[8.5px] font-bold uppercase tracking-wider text-slate-400 block px-0.5">
+                                Attach Evidence to Role(s):
+                              </span>
+                              {candidate.experience.map((exp) => (
+                                <label
+                                  key={exp.id}
+                                  className="flex items-start gap-2 p-1.5 rounded bg-white border border-slate-200/80 text-[9px] cursor-pointer hover:bg-slate-50"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={selectedTargets.expIds.includes(exp.id)}
+                                    onChange={(e) => {
+                                      const checked = e.target.checked;
+                                      setSelectedTargets((prev) => ({
+                                        ...prev,
+                                        expIds: checked
+                                          ? [...prev.expIds, exp.id]
+                                          : prev.expIds.filter((id) => id !== exp.id),
+                                      }));
+                                    }}
+                                    className="h-3 w-3 rounded text-emerald-600 focus:ring-emerald-500 mt-0.5"
+                                  />
+                                  <div className="min-w-0">
+                                    <span className="font-bold text-slate-900 block truncate">
+                                      {exp.company}
+                                    </span>
+                                    <span className="text-slate-500 block truncate">
+                                      {exp.title} ({exp.startDate || ''} - {exp.endDate || 'Present'})
+                                    </span>
+                                  </div>
+                                </label>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1.5 pt-1">
+                          <Button
+                            size="xs"
+                            disabled={isSavingSkill || (!selectedTargets.addToGeneral && selectedTargets.expIds.length === 0)}
+                            onClick={() => handleSaveClaimedSkill(req)}
+                            className="flex-1 h-6 text-[9.5px] bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer"
+                          >
+                            {isSavingSkill ? <Loader2 className="h-2.5 w-2.5 animate-spin mr-1" /> : <Check className="h-2.5 w-2.5 mr-1" />}
+                            Save to Profile
+                          </Button>
+                        </div>
+
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-1">
+                        {req.level === 'unproven' ? (
+                          addedSkills.has(req.label.toLowerCase()) ? (
+                            <Badge variant="outline" className="h-5 px-1.5 text-[8.5px] bg-emerald-50 text-emerald-700 border-emerald-200 font-bold flex items-center gap-1">
+                              <Check className="h-2.5 w-2.5" /> Added to Profile (Score Updated)
+                            </Badge>
+                          ) : (
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={() => {
+                                setClaimingReqId(req.requirementId);
+                                setSelectedTargets({ addToGeneral: true, expIds: [] });
+                              }}
+                              className="h-5 px-2 text-[9px] font-semibold border-slate-200 text-slate-700 hover:bg-slate-100 hover:text-black cursor-pointer flex items-center gap-1 shadow-2xs"
+                            >
+                              <PlusCircle className="h-2.5 w-2.5 text-emerald-600" />
+                              <span>Add &ldquo;{req.label}&rdquo; to Profile</span>
+                            </Button>
+                          )
+                        ) : (
+                          <span className="text-[9px] text-emerald-600 font-semibold flex items-center gap-1">
+                            <CheckCircle2 className="h-3 w-3 text-emerald-600" /> Matched
+                          </span>
+                        )}
+                      </div>
+
+
+                    )}
+                  </div>
                 </div>
               );
             })}

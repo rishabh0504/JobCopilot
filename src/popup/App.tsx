@@ -58,9 +58,13 @@ export const App: React.FC = () => {
 
   const {
     chat,
+    chatAsync,
+    startMatch,
+    reattach,
     cancel,
     output,
     isStreaming,
+    isComplete,
     error: streamingError,
   } = useOllama();
 
@@ -120,6 +124,16 @@ export const App: React.FC = () => {
     };
   }, [loadTabSession]);
 
+  // When stream completes or is no longer streaming, mark persistedStatus as completed
+  useEffect(() => {
+    if (isComplete || (!isStreaming && output && persistedStatus === 'streaming')) {
+      setPersistedStatus('completed');
+      if (activeUrlRef.current) {
+        updateJobSession(activeUrlRef.current, { status: 'completed' });
+      }
+    }
+  }, [isComplete, isStreaming, output, persistedStatus]);
+
   // Persist live changes
   useEffect(() => {
     if (output && activeUrlRef.current && extractedPage) {
@@ -134,6 +148,7 @@ export const App: React.FC = () => {
       getJobSessionCount().then(setCachedJobCount);
     }
   }, [output, isStreaming, extractedPage]);
+
 
   // Auto-scroll
   useEffect(() => {
@@ -203,6 +218,19 @@ export const App: React.FC = () => {
     }
   };
 
+  /**
+   * Resets active view state and performs a fresh analysis on the currently active tab
+   * while keeping all previous jobs intact in storage.
+   */
+  const handleNewAnalysis = async () => {
+    cancel();
+    setExtractedPage(null);
+    setPersistedOutput('');
+    setPersistedStatus('idle');
+    setError(null);
+    await handleAnalyze();
+  };
+
   const handleStop = () => {
     cancel();
     setPersistedStatus('completed');
@@ -210,6 +238,7 @@ export const App: React.FC = () => {
       updateJobSession(activeUrlRef.current, { status: 'completed' });
     }
   };
+
 
   const handleCopy = async () => {
     if (!effectiveOutput) return;
@@ -292,9 +321,14 @@ export const App: React.FC = () => {
           copied={copied}
           scrollRef={scrollRef}
           onAnalyze={handleAnalyze}
+          onNewAnalysis={handleNewAnalysis}
           onStop={handleStop}
           onCopy={handleCopy}
           onClearError={() => setError(null)}
+          chatAsync={chatAsync}
+          startMatch={startMatch}
+          reattach={reattach}
+          ollamaConfig={config}
         />
       )}
 

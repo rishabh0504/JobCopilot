@@ -15,12 +15,11 @@ import {
   Zap,
   Target,
   FileText,
+  PlusCircle,
 } from 'lucide-react';
 import {
   JobMatchResult,
-  LLMProfileMatcher,
   MatchRepository,
-  MatchResultBuilder,
 } from '@/features/matching';
 import {
   CandidateMemoryService,
@@ -28,11 +27,11 @@ import {
   CandidateProfile,
 } from '@/features/candidate';
 import {
-  OLLAMA_STORAGE_KEY,
-  DEFAULT_OLLAMA_CONFIG,
   OllamaConfig,
+  DEFAULT_OLLAMA_CONFIG,
   normalizeJobUrl,
 } from '@/features/ai-integration';
+import { OllamaChatRequest } from '@/features/ai-integration/client/ollama.types';
 import { MatchReportView } from '../components/MatchReportView';
 import { ResumeGeneratorView } from './ResumeGeneratorView';
 
@@ -49,6 +48,24 @@ interface MainAnalyzeViewProps {
   onStop: () => void;
   onCopy: () => void;
   onClearError: () => void;
+  /** Promise-based Ollama streamer from useOllama — injected by App.tsx */
+  chatAsync: (
+    request: OllamaChatRequest & Record<string, unknown>,
+    onProgress?: (accumulated: string) => void
+  ) => Promise<string>;
+  /** Background-native matching trigger from useOllama */
+  startMatch: (payload: {
+    jobText: string;
+    candidate: CandidateProfile;
+    matchUrl: string;
+    model?: string;
+  }) => string;
+  /** Background-native reattach from useOllama */
+  reattach: (target: { tabUrl?: string; matchUrl?: string; candidateId?: string }) => string;
+  /** Starts fresh analysis on current tab, preserving all existing items in memory */
+  onNewAnalysis?: () => void;
+  /** Active Ollama config (model, baseUrl) from chrome.storage via App.tsx */
+  ollamaConfig: OllamaConfig;
 }
 
 export const MainAnalyzeView: React.FC<MainAnalyzeViewProps> = ({
@@ -61,10 +78,15 @@ export const MainAnalyzeView: React.FC<MainAnalyzeViewProps> = ({
   copied,
   scrollRef,
   onAnalyze,
+  onNewAnalysis,
   onStop,
   onCopy,
   onClearError,
+  startMatch,
+  reattach,
+  ollamaConfig,
 }) => {
+
   const [activeTab, setActiveTab] = useState<'jd' | 'match'>('jd');
   const [showResumeTailoring, setShowResumeTailoring] = useState(false);
   const [candidate, setCandidate] = useState<CandidateProfile | null>(null);
@@ -79,7 +101,7 @@ export const MainAnalyzeView: React.FC<MainAnalyzeViewProps> = ({
   );
   const matchRepo = React.useMemo(() => new MatchRepository(), []);
 
-  // Check for saved candidate profile, cached match, and listen for live background matching progress
+  // Sync candidate memory, cached match result, and rebind to background matching stream if active
   useEffect(() => {
     const loadState = async () => {
       try {
@@ -87,40 +109,29 @@ export const MainAnalyzeView: React.FC<MainAnalyzeViewProps> = ({
         setCandidate(profile);
 
         if (extractedPage?.url) {
+          const normalizedUrl = normalizeJobUrl(extractedPage.url);
           const cachedMatch = await matchRepo.getMatch(extractedPage.url);
           if (cachedMatch) {
             setMatchResult(cachedMatch);
           }
 
-          // Check if background worker is currently evaluating a match for this URL
+          // Check if background worker is currently evaluating a match
           if (chrome.storage?.local) {
-            const normalizedUrl = normalizeJobUrl(extractedPage.url);
             const statusKey = `match_status:${normalizedUrl}`;
-            const matchKey = `job_copilot_match:${normalizedUrl}`;
-            const res = await chrome.storage.local.get([statusKey, matchKey]);
+            const res = await chrome.storage.local.get(statusKey);
             const status = res[statusKey];
-            const bgMatch = res[matchKey];
 
-            if (status?.status === 'evaluating') {
+            if (status?.status === 'evaluating_step1' || status?.status === 'evaluating_step2') {
               setIsMatching(true);
-              setMatchStatusMsg(`Evaluating match in background... (${status.tokens || 0} tokens)`);
-              // Try to reattach port to receive live tokens
-              try {
-                const port = chrome.runtime.connect({ name: 'ollama-stream' });
-                port.postMessage({
-                  type: 'stream:reattach',
-                  requestId: `reattach-match-${Date.now()}`,
-                  matchUrl: extractedPage.url,
-                });
-                port.onMessage.addListener((msg: any) => {
-                  if (msg.type === 'stream:chunk' && msg.chunk?.message?.content) {
-                    setMatchStatusMsg(`Comparing with candidate profile... (${Math.round(msg.chunk.message.content.length / 4)} tokens)`);
-                  }
-                });
-              } catch {}
-            } else if (bgMatch && !cachedMatch) {
-              const parsedResult = MatchResultBuilder.build(bgMatch, profile?.candidateId || 'candidate_default', `job-${Date.now()}`);
-              setMatchResult(parsedResult);
+              setActiveTab('match');
+              setMatchStatusMsg(
+                status.status === 'evaluating_step1'
+                  ? `Step 1/2: Extracting requirements in background... (~${status.tokens || 0} tokens)`
+                  : `Step 2/2: Evaluating candidate evidence in background... (~${status.tokens || 0} tokens)`
+              );
+
+              // Reattach port cleanly through useOllama hook
+              reattach({ matchUrl: extractedPage.url });
             }
           }
         }
@@ -131,31 +142,45 @@ export const MainAnalyzeView: React.FC<MainAnalyzeViewProps> = ({
 
     loadState();
 
-    // Listen for live match evaluation status changes from service worker
+    // Listen to real-time status, candidate profile, and match changes from service worker
     const handleStorageChange = (changes: Record<string, chrome.storage.StorageChange>, areaName: string) => {
-      if (areaName !== 'local' || !extractedPage?.url) return;
+      if (areaName !== 'local') return;
+
+      // Sync candidate profile if updated (e.g. skills claimed or resume re-uploaded)
+      const candidateKey = 'candidate:current_profile:candidate_default';
+      if (changes[candidateKey]?.newValue) {
+        setCandidate(changes[candidateKey].newValue as CandidateProfile);
+      }
+
+      if (!extractedPage?.url) return;
       const normalizedUrl = normalizeJobUrl(extractedPage.url);
       const statusKey = `match_status:${normalizedUrl}`;
-      const matchKey = `job_copilot_match:${normalizedUrl}`;
+      const matchStoreKey = `job_copilot_match:${normalizedUrl}`;
 
-      if (changes[statusKey]) {
+      if (changes[statusKey]?.newValue) {
         const newStatus = changes[statusKey].newValue;
-        if (newStatus?.status === 'evaluating') {
+        if (newStatus.status === 'evaluating_step1') {
           setIsMatching(true);
-          setMatchStatusMsg(`Evaluating match in background... (${newStatus.tokens || 0} tokens)`);
-        } else if (newStatus?.status === 'completed') {
+          setActiveTab('match');
+          setMatchStatusMsg(`Step 1/2: Extracting requirements... (~${newStatus.tokens || 0} tokens)`);
+        } else if (newStatus.status === 'evaluating_step2') {
+          setIsMatching(true);
+          setActiveTab('match');
+          setMatchStatusMsg(`Step 2/2: Evaluating candidate evidence... (~${newStatus.tokens || 0} tokens)`);
+        } else if (newStatus.status === 'completed') {
           setIsMatching(false);
           setMatchStatusMsg(null);
-          matchRepo.getMatch(extractedPage.url).then((m) => {
-            if (m) setMatchResult(m);
-          });
+        } else if (newStatus.status === 'error') {
+          setIsMatching(false);
+          setMatchStatusMsg(null);
+          setMatchError(newStatus.error || 'Matching failed');
         }
       }
 
-      if (changes[matchKey]?.newValue) {
-        const bgMatch = changes[matchKey].newValue;
-        const parsedResult = MatchResultBuilder.build(bgMatch, candidate?.candidateId || 'candidate_default', `job-${Date.now()}`);
-        setMatchResult(parsedResult);
+      if (changes[matchStoreKey]?.newValue) {
+        const completedMatch = changes[matchStoreKey].newValue as JobMatchResult;
+        setMatchResult(completedMatch);
+        matchRepo.saveMatch(extractedPage.url, completedMatch).catch(() => {});
         setIsMatching(false);
         setMatchStatusMsg(null);
       }
@@ -165,13 +190,14 @@ export const MainAnalyzeView: React.FC<MainAnalyzeViewProps> = ({
     return () => {
       chrome.storage?.onChanged?.removeListener(handleStorageChange);
     };
-  }, [extractedPage?.url, memoryService, matchRepo, candidate?.candidateId]);
+  }, [extractedPage?.url, memoryService, matchRepo, reattach]);
 
   const handleRunMatch = async () => {
     if (!effectiveOutput) return;
 
     setIsMatching(true);
-    setMatchStatusMsg('Loading latest candidate profile & evaluating...');
+    setActiveTab('match');
+    setMatchStatusMsg('Step 1/2: Extracting job requirements...');
 
     try {
       // Re-fetch the latest candidate profile directly to ensure fresh state
@@ -181,43 +207,26 @@ export const MainAnalyzeView: React.FC<MainAnalyzeViewProps> = ({
       }
       setCandidate(activeCandidate);
 
-      // Get active model from storage using the official storage key
-      const storage = chrome.storage?.local;
-      let model = DEFAULT_OLLAMA_CONFIG.model;
-      if (storage) {
-        const res = await storage.get(OLLAMA_STORAGE_KEY);
-        const config = res[OLLAMA_STORAGE_KEY] as OllamaConfig | undefined;
-        if (config?.model) {
-          model = config.model;
-        }
-      }
+      const model = ollamaConfig?.model || DEFAULT_OLLAMA_CONFIG.model;
+      const matchUrl = extractedPage?.url || `job-${Date.now()}`;
 
-      const matcher = new LLMProfileMatcher(model);
-      const result = await matcher.evaluateMatch(
-        activeCandidate,
-        effectiveOutput,
-        (progress) => {
-          setMatchStatusMsg(`Comparing with candidate profile... (${Math.round(progress.length / 4)} tokens)`);
-        },
-        extractedPage?.url
-      );
-
-      setMatchResult(result);
-      if (extractedPage?.url) {
-        await matchRepo.saveMatch(extractedPage.url, result);
-      }
-      setActiveTab('match');
-      setMatchStatusMsg(null);
-      setMatchError(null);
+      // Start background match execution cleanly through useOllama hook
+      startMatch({
+        jobText: effectiveOutput,
+        candidate: activeCandidate,
+        matchUrl,
+        model,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Match failed';
       console.error('[JobCopilot] Match evaluation error:', err);
       setMatchError(msg);
       setMatchStatusMsg(null);
-    } finally {
       setIsMatching(false);
     }
   };
+
+
 
   const isBusy = isExtracting || effectiveIsStreaming || isMatching;
 
@@ -385,10 +394,10 @@ export const MainAnalyzeView: React.FC<MainAnalyzeViewProps> = ({
                   matchResult={matchResult}
                   candidate={candidate}
                   jobUrl={extractedPage?.url}
-                  onReRunMatch={handleRunMatch}
+                  onMatchResultUpdated={(updated) => setMatchResult(updated)}
                   onOpenResumeGenerator={() => setShowResumeTailoring(true)}
-                  isMatching={isMatching}
                 />
+
               )
             ) : (
               <div className="flex flex-col items-center justify-center h-56 text-center space-y-2.5 px-4 text-slate-500">
@@ -422,42 +431,58 @@ export const MainAnalyzeView: React.FC<MainAnalyzeViewProps> = ({
       <Separator className="bg-slate-100" />
 
       {/* Action Footer */}
-      <footer className="p-2.5 bg-white shrink-0 flex items-center gap-2">
+      <footer className="px-3 py-2 bg-slate-50/80 border-t border-slate-100 shrink-0 flex items-center gap-1.5">
         {effectiveIsStreaming ? (
           <Button
             onClick={onStop}
             variant="destructive"
             size="sm"
-            className="flex-1 h-8.5 text-xs font-semibold shadow-xs hover:shadow-sm transition-all active:scale-[0.99] cursor-pointer"
+            className="flex-1 h-7.5 text-[11px] font-bold shadow-xs hover:shadow-sm transition-all active:scale-[0.99] cursor-pointer bg-red-600 hover:bg-red-700 text-white rounded-lg flex items-center justify-center gap-1.5"
           >
-            <Square className="mr-1.5 h-3.5 w-3.5 fill-current animate-pulse" />
-            Stop
+            <Square className="h-3 w-3 fill-current animate-pulse" />
+            <span>Stop Generating</span>
           </Button>
         ) : (
           <>
+            {/* Primary Analyze / Re-Analyze Button */}
             <Button
               onClick={onAnalyze}
               disabled={isBusy}
               size="sm"
-              className="relative flex-1 h-8.5 text-xs font-semibold overflow-hidden transition-all duration-200 active:scale-[0.99] cursor-pointer shadow-xs hover:shadow-sm bg-black hover:bg-slate-800 text-white border-0"
+              className="flex-1 h-7.5 text-[11px] font-semibold overflow-hidden transition-all duration-200 active:scale-[0.99] cursor-pointer shadow-2xs hover:shadow-xs bg-slate-900 hover:bg-black text-white border-0 rounded-lg px-2.5"
             >
               {isExtracting ? (
-                <div className="flex items-center justify-center gap-2">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-white" />
+                <div className="flex items-center justify-center gap-1.5">
+                  <Loader2 className="h-3 w-3 animate-spin text-white" />
                   <span>Sanitizing...</span>
                 </div>
               ) : effectiveOutput ? (
-                <div className="flex items-center justify-center gap-1.5">
+                <div className="flex items-center justify-center gap-1">
                   <RefreshCw className="h-3 w-3" />
                   <span>Re-Analyze</span>
                 </div>
               ) : (
-                <div className="flex items-center justify-center gap-1.5">
+                <div className="flex items-center justify-center gap-1">
                   <Sparkles className="h-3 w-3 text-slate-300" />
-                  <span>Analyze</span>
+                  <span>Analyze Page</span>
                 </div>
               )}
             </Button>
+
+            {/* + New Job Button (Fresh Analysis) */}
+            {effectiveOutput && onNewAnalysis && (
+              <Button
+                onClick={onNewAnalysis}
+                disabled={isBusy}
+                size="sm"
+                variant="outline"
+                title="Analyze current tab as a new distinct job entry in memory"
+                className="h-7.5 px-2 text-[10.5px] font-semibold border-slate-200 bg-white text-slate-700 hover:bg-slate-100 hover:text-black shadow-2xs cursor-pointer flex items-center gap-1 rounded-lg shrink-0"
+              >
+                <PlusCircle className="h-3 w-3 text-emerald-600" />
+                <span>+ New</span>
+              </Button>
+            )}
 
             {/* Profile Match Button */}
             {effectiveOutput && candidate && (
@@ -465,37 +490,38 @@ export const MainAnalyzeView: React.FC<MainAnalyzeViewProps> = ({
                 onClick={handleRunMatch}
                 disabled={isBusy}
                 size="sm"
-                className="h-8.5 px-3 text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs cursor-pointer transition-all active:scale-[0.98]"
+                className="h-7.5 px-2.5 text-[10.5px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-2xs cursor-pointer transition-all active:scale-[0.98] rounded-lg shrink-0 flex items-center gap-1"
               >
                 {isMatching ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin mr-1" />
+                  <Loader2 className="h-3 w-3 animate-spin" />
                 ) : (
-                  <Zap className="h-3 w-3 mr-1 text-amber-300 fill-amber-300" />
+                  <Zap className="h-2.5 w-2.5 text-amber-300 fill-amber-300" />
                 )}
-                <span>{matchResult ? 'Re-Match' : 'Match Profile'}</span>
+                <span>{matchResult ? 'Re-Match' : 'Match'}</span>
               </Button>
             )}
 
+            {/* Copy Button */}
             {effectiveOutput && (
               <Button
                 onClick={onCopy}
                 variant="outline"
                 size="sm"
-                className="h-8.5 px-2.5 text-xs font-medium border-slate-200 text-slate-700 hover:bg-slate-50 hover:text-black shadow-xs cursor-pointer"
+                title="Copy job requirements markdown"
+                className="h-7.5 w-7.5 p-0 border-slate-200 bg-white text-slate-600 hover:bg-slate-100 hover:text-black shadow-2xs cursor-pointer rounded-lg shrink-0 flex items-center justify-center"
                 disabled={effectiveIsStreaming}
               >
                 {copied ? (
-                  <div className="flex items-center gap-1 text-emerald-600 font-medium">
-                    <Check className="h-3.5 w-3.5" />
-                  </div>
+                  <Check className="h-3.5 w-3.5 text-emerald-600 font-bold" />
                 ) : (
-                  <Copy className="h-3.5 w-3.5 text-slate-500" />
+                  <Copy className="h-3.5 w-3.5" />
                 )}
               </Button>
             )}
           </>
         )}
       </footer>
+
     </div>
   );
 };

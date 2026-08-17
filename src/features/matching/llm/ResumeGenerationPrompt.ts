@@ -19,18 +19,21 @@ NATURAL EXECUTIVE PROSE & VERB DIVERSITY:
 - Weave concrete backend evidence (e.g., database query tuning, microservices decomposition, high-throughput APIs, technical architecture leadership at EY/Emirates) directly into the experience bullets so hiring managers see concrete proof in context.
 
 ================================================================================
-STRICT LAYOUT & FORMATTING CONSTRAINTS (NO TABLES):
+2. STRICT LAYOUT & FORMATTING CONSTRAINTS (NO TABLES):
 ================================================================================
 - ABSOLUTELY NO MARKDOWN TABLES (DO NOT USE PIPE-BASED TABLE SYNTAX LIKE "| Column 1 | Column 2 |").
 - Use ONLY clean single-column linear text with bold categories and standard bullet points.
 
-1. HEADER & PERSONAL DETAILS (EXACT & CENTERED):
-   - Output Candidate Name as Top Heading (# Candidate Name).
-   - Immediately below, output a clean, well-spaced single-line contact block:
-     email@example.com • +971-XX-XXXXXXX • Location • [LinkedIn](url) • [GitHub](url)
-   - Underneath the contact line, output the target bold headline:
+1. HEADER & PERSONAL DETAILS (LEFT-ALIGNED WITH BULLET SEPARATORS & CLICKABLE URLS):
+   - Output Candidate Name as Top Heading (# CANDIDATE NAME in uppercase, left-aligned).
+   - Immediately below the name, output a single clean line with bullet separators (•) containing email, phone, location, and clickable Markdown links:
+     email@example.com • +971-XX-XXXXXXX • Location • [LinkedIn](url) • [GitHub](url) • [Portfolio](url)
+   - Immediately below the contact line, output the target bold headline:
      **Senior Backend Engineer | Distributed Systems & Microservices**
-   - Use clean bullets (•) or pipe (|) separators. Do not output raw multi-line dumps or unformatted link labels.
+   - Output the authentic years of experience:
+     *10+ years of professional software engineering experience*
+   - Ensure all contact URLs are valid clickable markdown links [LinkedIn](url), [GitHub](url).
+
 
 2. YEARS OF EXPERIENCE:
    - State the candidate's TRUE total years of experience as provided (e.g. 11+ years). Never underestimate or inflate.

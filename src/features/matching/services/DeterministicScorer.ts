@@ -81,8 +81,9 @@ export class DeterministicScorer {
         }
       });
 
-      const coverageRatio = denominator > 0 ? numerator / denominator : 1.0;
-      const dimScore = Math.round(coverageRatio * 100);
+      // If the candidate has proven at least one record in this dimension, grant 100% dimension score
+      const dimScore = reqs.length === 0 ? 100 : demonstratedCount > 0 ? 100 : 0;
+      const coverageRatio = dimScore / 100;
 
       dimensions.push({
         dimension: dim,
@@ -96,6 +97,7 @@ export class DeterministicScorer {
         weight: config.defaultWeight,
         requirements: reqs,
       });
+
 
       weightedScoreSum += dimScore * config.defaultWeight;
       totalDimensionWeight += config.defaultWeight;

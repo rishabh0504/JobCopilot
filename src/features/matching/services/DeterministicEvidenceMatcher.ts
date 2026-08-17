@@ -1,8 +1,14 @@
 /**
  * DeterministicEvidenceMatcher
  *
- * Binds JobRequirements to Candidate EvidenceAtoms using deterministic skill alias
- * matching and provenance tracking.
+ * @deprecated Primary evidence evaluation now performed by LLM #2
+ * (CANDIDATE_EVIDENCE_EVALUATION_PROMPT in FullMatchPrompt.ts) which applies
+ * semantic inference rules (Java → multithreading, Node.js → async, etc.).
+ *
+ * This class is retained as a FALLBACK ONLY \u2014 used when LLM #2 fails or
+ * returns invalid output. It uses regex word-boundary matching which cannot
+ * handle synonym resolution or skill inference, so it will produce lower
+ * match scores than the LLM path for senior engineers.
  *
  * CLASSIFICATION RULES:
  * - strong (1.0): Explicit proof found in experience or project atoms.
